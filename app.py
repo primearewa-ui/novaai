@@ -1,6 +1,7 @@
 import io, os, json, html, base64, random, asyncio, logging, time
 import httpx
 from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import HTMLResponse
 from PIL import Image, ImageDraw, ImageFont
 
 TOKEN, SECRET = os.environ["BOT_TOKEN"], os.environ["WEBHOOK_SECRET"]
@@ -10,13 +11,25 @@ R_URL = os.getenv("KV_REST_API_URL") or os.environ["UPSTASH_REDIS_REST_URL"]
 R_TOKEN = os.getenv("KV_REST_API_TOKEN") or os.environ["UPSTASH_REDIS_REST_TOKEN"]
 SELL = os.getenv("SELL") == "1"  # turn on only with hosting that allows sales
 NAME = "Nova AI 🤖✨"
-MODELS = {"fast": ("⚡ Fast", os.getenv("FAST_MODEL", "gemini-3.1-flash-lite"), 10),
-          "smart": ("🧠 Smart", os.getenv("SMART_MODEL", "gemini-3.8-flash"), 30)}
+FAST = os.getenv("FAST_MODEL", "gemini-3.1-flash-lite")
+SMART = os.getenv("SMART_MODEL", "gemini-3.8-flash")
+# key: label, model, cost, premium only, memory, extra instruction
+MODELS = {"fast": ("⚡ Fast", FAST, 10, False, 8, ""),
+          "smart": ("🧠 Smart", SMART, 30, False, 8, ""),
+          "turbo": ("🚀 Turbo", FAST, 8, True, 8, "Answer in at most 60 words."),
+          "deep": ("💎 Deep", SMART, 50, True, 20, "Think carefully and give a thorough, well organised answer.")}
+STYLES = {"helper": ("🤖 Assistant", False, ""), "teacher": ("🎓 Teacher", False, "Teach step by step."),
+          "business": ("💼 Business Coach", True, "Give practical business advice."),
+          "writer": ("✍️ Writer", True, "Be a skilled creative writer and editor."),
+          "coder": ("👨‍💻 Coder", True, "Be a careful programming expert.")}
+PACKS = {"s": (50, 1000), "m": (100, 2500), "l": (250, 7000)}  # Stars, credits
+DAILY, GROUP = 100, "https://t.me/ReceiptGenOfficial"
+LINE = "━━━━━━━━━━━━"
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-nano-banana-2.1")
 IMAGE_LIMIT = int(os.getenv("IMAGE_DAILY_LIMIT", "20"))  # all users together: protects your bill
-START, VOICE, PHOTO, IMAGE, STARS, PACK = 1000, 20, 30, 200, 100, 2000
+START, VOICE, PHOTO, IMAGE = 1000, 20, 30, 200
 FX = ["5046509860389126442", "5104841245755180586", "5159385139981059251", "5107584321108051014"]
-KEYS = [["💬 New Chat", "🧠 Models"], ["🎨 Create Image", "👤 Profile"], ["⚡ Get Credits", "🎁 Invite"], ["❓ Help"]]
+KEYS = [["💬 New Chat", "🧠 Models"], ["🎨 Create Image", "👤 Profile"], ["⚡ Get Credits", "🎁 Invite"], ["🎭 Styles", "🎁 Daily Bonus"], ["💎 Premium", "📢 Group"], ["❓ Help"]]
 
 app = FastAPI()
 http = httpx.AsyncClient(timeout=55)
@@ -49,9 +62,10 @@ async def say(chat, text, rows=None, keys=None, plain=False):
 def btn(text, data):
     return {"text": text, "callback_data": data}
 
-async def gemini(model, contents, config=None):
+async def gemini(model, contents, config=None, extra=""):
     body = {"contents": contents, "systemInstruction": {"parts": [{"text":
-            "You are Nova AI, a helpful, friendly assistant. Reply in the user's language."}]}}
+            "You are Nova AI, a helpful, friendly assistant. Reply in the user's language. "
+            "Use plain text without Markdown, with a few fitting emojis. " + extra}]}}
     if config:
         body = {"contents": contents, "generationConfig": config}
     r = await http.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -66,8 +80,6 @@ async def file_part(file_id, mime):
     return {"inlineData": {"mimeType": mime, "data": base64.b64encode(raw).decode()}}
 
 async def spend(uid, cost):
-    if uid == ADMIN:
-        return True
     if await redis("DECRBY", f"ai:cr:{uid}", cost) >= 0:
         return True
     await redis("INCRBY", f"ai:cr:{uid}", cost)
@@ -76,27 +88,44 @@ async def spend(uid, cost):
 
 async def fail(uid, cost, error):
     logging.error("AI error: %s", error)
-    if uid != ADMIN:
-        await redis("INCRBY", f"ai:cr:{uid}", cost)
-    await say(uid, "😔 That didn't work. No credits were taken.")
+    await redis("INCRBY", f"ai:cr:{uid}", cost)
+    busy = str(error).startswith("429")
+    await say(uid, "⏳ This feature has reached its limit. Please try later. No credits were taken." if busy
+                   else "😔 That didn't work. No credits were taken.")
     if uid == ADMIN:
         await say(uid, f"Admin detail: {error}"[:900], plain=True)
 
-async def chat_ai(uid, parts, cost, label):
+async def is_pro(uid):
+    return uid == ADMIN or await redis("EXISTS", f"ai:pro:{uid}")
+
+async def current(uid):
+    key = await redis("GET", f"ai:model:{uid}") or "fast"
+    style = await redis("GET", f"ai:style:{uid}") or "helper"
+    pro = await is_pro(uid)
+    if key not in MODELS or (MODELS[key][3] and not pro):
+        key = "fast"
+    if style not in STYLES or (STYLES[style][1] and not pro):
+        style = "helper"
+    return MODELS[key], STYLES[style]
+
+async def chat_ai(uid, parts, extra_cost, label):
+    (name, model, cost, _, memory, hint), style = await current(uid)
+    cost = max(cost, extra_cost)
     if not await spend(uid, cost):
         return
     await tg("sendChatAction", {"chat_id": uid, "action": "typing"})
-    _, model, _ = MODELS[await redis("GET", f"ai:model:{uid}") or "fast"]
     history = json.loads(await redis("GET", f"ai:hist:{uid}") or "[]")
     try:
-        out = await gemini(model, history + [{"role": "user", "parts": parts}])
+        out = await gemini(model, history[-memory:] + [{"role": "user", "parts": parts}], extra=f"{style[2]} {hint}")
         answer = "".join(p.get("text", "") for p in out if not p.get("thought")) or "🤔"
     except Exception as e:
         return await fail(uid, cost, e)
+    answer = answer.replace("**", "")
     history += [{"role": "user", "parts": [{"text": label[:1000]}]}, {"role": "model", "parts": [{"text": answer[:2000]}]}]
-    await redis("SET", f"ai:hist:{uid}", json.dumps(history[-8:]), "EX", 86400)
+    await redis("SET", f"ai:hist:{uid}", json.dumps(history[-20:]), "EX", 86400)
     await redis("INCR", "ai:messages")
-    await say(uid, answer, plain=True)
+    left = await redis("GET", f"ai:cr:{uid}")
+    await say(uid, f"{style[0]}  •  {name}\n{LINE}\n{answer}\n{LINE}\n⚡ -{cost}  •  {left} credits left", plain=True)
 
 async def image(uid, prompt):
     day = f"ai:img:{int(time.time()) // 86400}"
@@ -137,7 +166,7 @@ async def setup():
 
 async def panel():
     await say(ADMIN, f"🛠 <b>ADMIN PANEL</b>\n\n👥 Users: {await redis('SCARD', 'ai:users')}\n💬 Replies: {await redis('GET', 'ai:messages') or 0}\n\n"
-              "<code>/add ID 500</code> · <code>/ban ID</code> · <code>/unban ID</code>\n<code>/addall 500</code>\nReply with /broadcast",
+              "<code>/add ID 500</code> · <code>/ban ID</code> · <code>/unban ID</code>\n<code>/addall 500</code> · <code>/group LINK</code>\nReply with /broadcast",
               [[btn("➕ 100 to all", "all:100"), btn("➕ 500 to all", "all:500")], [btn("👥 Pick a user", "users:0")]])
 
 async def users(page):
@@ -151,6 +180,17 @@ async def users(page):
 async def on_button(c):
     uid, data = c["from"]["id"], c["data"]
     kind, _, value = data.partition(":")
+    if kind == "model" and value in MODELS and MODELS[value][3] and not await is_pro(uid):
+        return await shop(uid)
+    if kind == "style" and value in STYLES:
+        if STYLES[value][1] and not await is_pro(uid):
+            return await shop(uid)
+        await redis("SET", f"ai:style:{uid}", value)
+        return await say(uid, f"✅ {STYLES[value][0]} style selected 🪅")
+    if kind == "pro" and uid == ADMIN:
+        await redis("SET", f"ai:pro:{value}", 1, "EX", 2592000)
+        await say(int(value), "💎 You now have <b>30 days of Premium</b>! 🥳")
+        return await say(uid, "✅ Premium given")
     if kind == "model" and value in MODELS:
         await redis("SET", f"ai:model:{uid}", value)
         return await say(uid, f"✅ {MODELS[value][0]} selected")
@@ -162,7 +202,7 @@ async def on_button(c):
         await users(int(value))
     elif kind == "u":
         await say(uid, f"👤 <code>{value}</code>\n⚡ {await redis('GET', f'ai:cr:{value}') or 0} credits",
-                  [[btn(f"➕ {n}", f"give:{value}:{n}") for n in (100, 500, 1000)], [btn("🚫 Ban", f"ban:{value}")]])
+                  [[btn(f"➕ {n}", f"give:{value}:{n}") for n in (100, 500, 1000)], [btn("💎 30 days Premium", f"pro:{value}"), btn("🚫 Ban", f"ban:{value}")]])
     elif kind == "give":
         target, n = value.split(":")
         await redis("INCRBY", f"ai:cr:{target}", int(n))
@@ -188,11 +228,17 @@ async def on_button(c):
                   None if done else [[btn("▶️ Next batch", f"bc:{msg_id}:{cursor}")]])
 
 async def shop(uid):
+    text = f"💎 <b>CREDIT STORE</b>\n{LINE}\nEvery pack includes <b>30 days of Premium</b>\n"
+    rows = []
+    for k, (stars, credits) in PACKS.items():
+        text += f"\n⚡ {credits:,} credits  •  {stars} ⭐"
+        if SELL:
+            r = await tg("createInvoiceLink", {"title": f"{credits} credits", "description": "AI credits and 30 days Premium",
+                         "payload": k, "currency": "XTR", "prices": [{"label": "Credits", "amount": stars}]})
+            rows.append([{"text": f"Buy {credits:,} · {stars} ⭐", "url": r["result"]}])
     if not SELL:
-        return await say(uid, "⚡ Buying credits is coming soon. Invite friends to earn 200 each! 🎁")
-    r = await tg("createInvoiceLink", {"title": f"{PACK} credits", "description": "AI credits", "payload": "pack",
-                 "currency": "XTR", "prices": [{"label": "Credits", "amount": STARS}]})
-    await say(uid, "💎 <b>Get credits</b>", [[{"text": f"{PACK} credits · {STARS} Stars", "url": r["result"]}]])
+        text += f"\n\n🔜 Buying opens soon. Claim your free {DAILY} daily credits!"
+    await say(uid, text, rows or None)
 
 async def on_message(m):
     uid, u = m["chat"]["id"], m["from"]
@@ -212,6 +258,9 @@ async def on_message(m):
             await redis("INCRBY", f"ai:cr:{ref}", 200)
             await say(int(ref), "🎁 A friend joined. <b>+200 credits</b> 🥳")
     if uid == ADMIN:
+        if cmd == "/group" and len(parts) == 2 and parts[1].startswith("https://t.me/"):
+            await redis("SET", "ai:group", parts[1])
+            return await say(uid, "✅ Group updated")
         if cmd == "/admin":
             return await panel()
         if cmd == "/setup":
@@ -240,7 +289,23 @@ async def on_message(m):
         await redis("DEL", f"ai:hist:{uid}", state)
         await say(uid, "✨ Fresh chat started. Ask me anything!")
     elif text == "🧠 Models":
-        await say(uid, "Choose a model:", [[btn(f"{v[0]} · {v[2]} credits", f"model:{k}")] for k, v in MODELS.items()])
+        await say(uid, "🧠 <b>Choose a model</b>\n💎 = Premium",
+                  [[btn(f"{v[0]} · {v[2]} credits" + (" 💎" if v[3] else ""), f"model:{k}")] for k, v in MODELS.items()])
+    elif text == "🎭 Styles":
+        await say(uid, "🎭 <b>Choose a chat style</b>",
+                  [[btn(v[0] + (" 💎" if v[1] else ""), f"style:{k}")] for k, v in STYLES.items()])
+    elif text == "🎁 Daily Bonus":
+        if await redis("SET", f"ai:daily:{uid}:{int(time.time()) // 86400}", 1, "NX", "EX", 172800):
+            await redis("INCRBY", f"ai:cr:{uid}", DAILY)
+            await say(uid, f"🎉 <b>+{DAILY} credits!</b> Come back tomorrow 🥳")
+        else:
+            await say(uid, "⏳ Already claimed today. Come back tomorrow.")
+    elif text == "💎 Premium":
+        state_text = "✅ Active" if await is_pro(uid) else "Not active"
+        await say(uid, f"💎 <b>PREMIUM</b>: {state_text}\n{LINE}\n🚀 Turbo and 💎 Deep models\n🎭 Business, Writer and Coder styles\n🧠 Longer memory on Deep",
+                  [[btn("⚡ Credit Store", "shop")]])
+    elif text == "📢 Group":
+        await say(uid, "📢 News and new features", [[{"text": "✨ Join", "url": await redis("GET", "ai:group") or GROUP}]])
     elif text == "🎨 Create Image":
         await redis("SET", state, "image", "EX", 600)
         await say(uid, f"🎨 Describe your picture. Cost: {IMAGE} credits.")
@@ -252,14 +317,28 @@ async def on_message(m):
         me = (await tg("getMe", {}))["result"]["username"]
         await say(uid, f"🎁 Earn 200 credits per new friend:\nhttps://t.me/{me}?start={uid}")
     elif text in ("❓ Help", "/terms"):
-        await say(uid, f"💬 Text from 10 · 🎙 Voice {VOICE} · 📸 Photo {PHOTO} · 🎨 Image {IMAGE} credits.\n\nYour messages go to Google's AI, which may use them to improve its products. Don't send private information. AI can be wrong.")
+        await say(uid, f"💬 Text from 8 · 🎙 Voice {VOICE} · 📸 Photo {PHOTO} · 🎨 Image {IMAGE} credits.\n\nYour messages go to Google's AI, which may use them to improve its products. Don't send private information. AI can be wrong.")
     elif text == "/paysupport":
         await say(uid, f"Payment help: {os.getenv('SUPPORT_CONTACT', 'the bot owner')}")
     elif await redis("GET", state) == "image":
         await redis("DEL", state)
         await image(uid, text)
     else:
-        await chat_ai(uid, [{"text": text[:4000]}], MODELS[await redis("GET", f"ai:model:{uid}") or "fast"][2], text)
+        await chat_ai(uid, [{"text": text[:4000]}], 0, text)
+
+PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nova AI</title><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;text-align:center;color:#fff;font-family:system-ui;
+background:linear-gradient(135deg,#12062e,#31106e,#9d1f7a,#12062e);background-size:300% 300%;animation:g 12s ease infinite}
+@keyframes g{50%{background-position:100% 100%}}main{padding:24px;margin:16px;border-radius:28px;background:#ffffff14}
+h1{font-size:48px;margin:8px}a{display:inline-block;margin-top:16px;padding:14px 32px;border-radius:40px;background:#fff;color:#31106e;font-weight:700;text-decoration:none}
+</style><main><h1>🤖✨ Nova AI</h1><p>💬 Chat · 🎙 Voice · 📸 Photos · 🎨 Images</p><p>1,000 free credits to start</p>
+<a href="https://t.me/BOTNAME">Open in Telegram</a></main>"""
+
+@app.get("/", response_class=HTMLResponse)
+async def home():
+    me = await tg("getMe", {})
+    return PAGE.replace("BOTNAME", me["result"]["username"])
 
 @app.post("/webhook")
 async def webhook(req: Request):
@@ -272,7 +351,8 @@ async def webhook(req: Request):
     m = u.get("message")
     if m and (p := m.get("successful_payment")):
         if await redis("SET", f"ai:pay:{p['telegram_payment_charge_id']}", 1, "NX"):
-            await redis("INCRBY", f"ai:cr:{m['from']['id']}", PACK)
+            await redis("INCRBY", f"ai:cr:{m['from']['id']}", PACKS[p["invoice_payload"]][1])
+            await redis("SET", f"ai:pro:{m['from']['id']}", 1, "EX", 2592000)
         await say(m["chat"]["id"], "✅ Credits added 🎉")
         return {}
     if not await redis("SET", f"ai:upd:{u['update_id']}", 1, "NX", "EX", 86400):
