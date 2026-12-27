@@ -1,4 +1,4 @@
-import io, os, json, html, base64, asyncio, logging, time
+import io, os, json, html, base64, asyncio, logging, time, re, uuid
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse
@@ -12,12 +12,13 @@ R_TOKEN = os.getenv("KV_REST_API_TOKEN") or os.environ["UPSTASH_REDIS_REST_TOKEN
 SELL = os.getenv("SELL") == "1"  # turn on only with hosting that allows sales
 NAME = "Nova AI 🤖✨"
 FAST = os.getenv("FAST_MODEL", "gemini-3.1-flash-lite")
-SMART = os.getenv("SMART_MODEL", "gemini-3.8-flash")
 # key: label, model, cost, premium only, memory, extra instruction
-MODELS = {"fast": ("⚡ Fast", FAST, 10, False, 8, ""),
-          "smart": ("🧠 Smart", SMART, 30, False, 8, ""),
-          "turbo": ("🚀 Turbo", FAST, 8, True, 8, "Answer in at most 60 words."),
-          "deep": ("💎 Deep", SMART, 50, True, 20, "Think carefully and give a thorough, well organised answer.")}
+MODELS = {
+    "fast": ("⚡ Fast", FAST, 10, False, 8, ""),
+    "coder": ("👨‍💻 Coder", FAST, 10, False, 8,
+              "Write practical code and shell commands in fenced code blocks, with the language specified where useful. "
+              "Explain briefly. Do not claim you have run commands or accessed files."),
+}
 STYLES = {"helper": ("🤖 Assistant", False, ""), "teacher": ("🎓 Teacher", False, "Teach step by step."),
           "business": ("💼 Business Coach", True, "Give practical business advice."),
           "writer": ("✍️ Writer", True, "Be a skilled creative writer and editor."),
@@ -115,6 +116,8 @@ async def deliver(method, data, files=None):
         await asyncio.sleep(wait)
         result = await tg(method, data, files)
     if not result.get("ok"):
+        if method == "editMessageText" and "message is not modified" in result.get("description", "").lower():
+            return
         raise ProviderError("Telegram", result.get("error_code", 502))
 
 
@@ -146,10 +149,16 @@ async def say(chat, text, rows=None, keys=None, plain=False):
 def btn(text, data):
     return {"text": text, "callback_data": data}
 
+def ai_body(contents, extra="", code_mode=False):
+    instruction = ("You are Nova AI, a helpful, friendly assistant. Reply in the user's language. "
+                   + ("Use fenced code blocks for code and commands. " if code_mode
+                      else "Use plain text without Markdown, with a few fitting emojis. ")
+                   + extra)
+    return {"contents": contents, "systemInstruction": {"parts": [{"text": instruction}]}}
+
+
 async def gemini(model, contents, config=None, extra=""):
-    body = {"contents": contents, "systemInstruction": {"parts": [{"text":
-            "You are Nova AI, a helpful, friendly assistant. Reply in the user's language. "
-            "Use plain text without Markdown, with a few fitting emojis. " + extra}]}}
+    body = ai_body(contents, extra)
     if config:
         body = {"contents": contents, "generationConfig": config}
     async with asyncio.timeout(AI_TIMEOUT):
@@ -164,6 +173,57 @@ async def gemini(model, contents, config=None, extra=""):
         if not parts:
             raise ProviderError("Gemini returned no answer", 422)
         return parts
+
+
+async def gemini_stream(model, contents, extra="", code_mode=False):
+    """Yield text from Gemini server-sent events without logging provider payloads."""
+    body = ai_body(contents, extra, code_mode)
+    finished = False
+    async with http.stream(
+        "POST", f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent",
+        params={"alt": "sse"}, json=body, headers={"x-goog-api-key": KEY},
+        timeout=httpx.Timeout(28.0, connect=4.0),
+    ) as response:
+        if response.status_code != 200:
+            raise ProviderError("Gemini", response.status_code)
+        data = []
+        async for line in response.aiter_lines():
+            if line.startswith("data:"):
+                data.append(line[5:].lstrip())
+            elif not line and data:
+                event = "\n".join(data)
+                data.clear()
+                if event == "[DONE]":
+                    break
+                parts, complete = stream_event(event)
+                finished = finished or complete
+                for text in parts:
+                    yield text
+        if data:
+            event = "\n".join(data)
+            if event != "[DONE]":
+                parts, complete = stream_event(event)
+                finished = finished or complete
+                for text in parts:
+                    yield text
+    if not finished:
+        raise ProviderError("Gemini stream ended early", 502)
+
+
+def stream_event(data):
+    payload = json.loads(data)
+    if payload.get("error"):
+        raise ProviderError("Gemini stream", 502)
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        return [], False
+    candidate = candidates[0]
+    reason = candidate.get("finishReason")
+    if reason and reason not in ("STOP", "MAX_TOKENS"):
+        raise ProviderError("Gemini blocked the reply", 422)
+    parts = [part["text"] for part in (candidate.get("content") or {}).get("parts", []) or []
+             if not part.get("thought") and isinstance(part.get("text"), str)]
+    return parts, bool(reason)
 
 
 async def file_part(file_id, mime):
@@ -218,6 +278,9 @@ async def is_pro(uid):
 async def current(uid):
     key, style, premium = await redis("MGET", f"ai:model:{uid}", f"ai:style:{uid}", f"ai:pro:{uid}")
     key, style = key or "fast", style or "helper"
+    # Old model buttons or saved selections can survive a deployment.
+    if key in ("smart", "turbo", "deep"):
+        key = "fast"
     pro = uid == ADMIN or premium is not None
     if key not in MODELS or (MODELS[key][3] and not pro):
         key = "fast"
@@ -234,12 +297,108 @@ async def typing(uid):
         await asyncio.sleep(4)
 
 
+def preview_clock():
+    return time.monotonic()
+
+
+class ReplyPreview:
+    """Use Telegram drafts when available; fall back to editing a placeholder."""
+    def __init__(self, uid):
+        self.uid = uid
+        self.draft_id = uuid.uuid4().int % 2147483647 + 1
+        self.message_id = None
+        self.drafts = True
+        self.last_update = 0.0
+        self.last_text = ""
+
+    async def update(self, answer, force=False):
+        text = next(split_text(answer), "")
+        now = preview_clock()
+        if not text or text == self.last_text or (not force and now - self.last_update < 1.2):
+            return
+        self.last_update = now
+        try:
+            if self.drafts:
+                result = await tg("sendMessageDraft", {
+                    "chat_id": self.uid, "draft_id": self.draft_id, "text": text
+                })
+                if result.get("ok"):
+                    self.last_text = text
+                    return
+                if result.get("error_code") == 429:
+                    return
+                self.drafts = False
+            if self.message_id is None:
+                result = await tg("sendMessage", {"chat_id": self.uid, "text": text})
+                if result.get("ok"):
+                    self.message_id = result.get("result", {}).get("message_id")
+            else:
+                result = await tg("editMessageText", {
+                    "chat_id": self.uid, "message_id": self.message_id, "text": text
+                })
+            if result.get("ok"):
+                self.last_text = text
+        except (httpx.HTTPError, ValueError):
+            logging.warning("Could not update reply preview")
+
+    async def finish(self, answer, code_mode):
+        chunks = format_code_reply(answer) if code_mode else [
+            {"text": chunk} for chunk in split_text(answer)
+        ]
+        for index, chunk in enumerate(chunks):
+            data = {"chat_id": self.uid, **chunk}
+            if index == 0 and self.message_id is not None:
+                data["message_id"] = self.message_id
+                await deliver("editMessageText", data)
+            else:
+                await deliver("sendMessage", data)
+
+    async def discard(self):
+        if self.message_id is not None:
+            try:
+                await tg("deleteMessage", {"chat_id": self.uid, "message_id": self.message_id})
+            except (httpx.HTTPError, ValueError):
+                pass
+
+
+def format_code_reply(answer):
+    """Escape generated text and turn fenced code into Telegram copyable blocks."""
+    fragments = []
+    start = 0
+    for match in re.finditer(r"```[^\n`]*\n([\s\S]*?)```", answer):
+        if match.start() > start:
+            fragments.append((False, answer[start:match.start()]))
+        fragments.append((True, match.group(1)))
+        start = match.end()
+    if start < len(answer):
+        fragments.append((False, answer[start:]))
+    chunks = []
+    body, length = "", 0
+    for code, fragment in fragments:
+        for part in split_text(fragment, 3500):
+            size = len(part.encode("utf-16-le")) // 2
+            if length + size > 3900 and body:
+                chunks.append({"text": body, "parse_mode": "HTML"})
+                body, length = "", 0
+            escaped = html.escape(part)
+            body += f"<pre>{escaped}</pre>" if code else escaped
+            length += size
+    if body:
+        chunks.append({"text": body, "parse_mode": "HTML"})
+    if not chunks:
+        chunks = [{"text": html.escape(part), "parse_mode": "HTML"} for part in split_text(answer)]
+    return chunks
+
+
 async def chat_ai(uid, parts, extra_cost, label):
     (name, model, cost, _, memory, hint), style = await current(uid)
     cost = max(cost, extra_cost)
     if not await spend(uid, cost):
         return
     indicator = asyncio.create_task(typing(uid))
+    preview = ReplyPreview(uid)
+    answer = ""
+    code_mode = name == MODELS["coder"][0] or style == STYLES["coder"]
     try:
         try:
             history = json.loads(await redis("GET", f"ai:hist:{uid}") or "[]")
@@ -248,12 +407,21 @@ async def chat_ai(uid, parts, extra_cost, label):
             history = []
         if not isinstance(history, list):
             history = []
-        out = await gemini(model, history[-memory:] + [{"role": "user", "parts": parts}], extra=f"{style[2]} {hint}")
-        answer = "".join(p.get("text", "") for p in out if not p.get("thought")).replace("**", "").strip()
+        async with asyncio.timeout(AI_TIMEOUT):
+            async for text in gemini_stream(model, history[-memory:] + [{"role": "user", "parts": parts}],
+                                            extra=f"{style[2]} {hint}", code_mode=code_mode):
+                answer += text
+                if len(answer) > 40000:
+                    raise ProviderError("Gemini response too long", 422)
+                await preview.update(answer)
+        answer = answer.strip()
         if not answer:
             raise ProviderError("Gemini returned no text", 422)
-        await say(uid, f"{style[0]}  •  {name}\n{LINE}\n{answer}", plain=True)
+        if not code_mode:
+            answer = answer.replace("**", "")
+        await preview.finish(answer, code_mode)
     except Exception as error:
+        await preview.discard()
         return await fail(uid, cost, error)
     finally:
         indicator.cancel()
@@ -264,6 +432,7 @@ async def chat_ai(uid, parts, extra_cost, label):
         await redis("INCR", "ai:messages")
     except Exception as error:
         logging.warning("Could not save AI history or metrics: %s", type(error).__name__)
+
 
 async def image(uid, prompt):
     day = f"ai:img:{day_number()}"
@@ -330,7 +499,9 @@ async def on_button(c):
         await redis("SET", f"ai:pro:{value}", 1, "EX", 2592000)
         await say(int(value), "💎 You now have <b>30 days of Premium</b>! 🥳")
         return await say(uid, "✅ Premium given")
-    if kind == "model" and value in MODELS:
+    if kind == "model":
+        if value not in MODELS:
+            return await say(uid, "That model is no longer available. Choose Fast or Coder from the Models menu.")
         await redis("SET", f"ai:model:{uid}", value)
         return await say(uid, f"✅ {MODELS[value][0]} selected")
     if kind == "daily":
@@ -428,7 +599,7 @@ async def on_message(m):
         await redis("DEL", f"ai:hist:{uid}", state)
         await say(uid, "✨ Fresh chat started. Ask me anything!")
     elif text == "🧠 Models":
-        await say(uid, "🧠 <b>Choose a model</b>\n💎 = Premium",
+        await say(uid, "🧠 <b>Choose your mode</b>\nFast for everyday questions · Coder for code and commands",
                   [[btn(f"{v[0]} · {v[2]} credits" + (" 💎" if v[3] else ""), f"model:{k}")] for k, v in MODELS.items()])
     elif text == "🎭 Styles":
         await say(uid, "🎭 <b>Choose a chat style</b>",
@@ -437,7 +608,7 @@ async def on_message(m):
         await claim_daily(uid)
     elif text == "💎 Premium":
         state_text = "✅ Active" if await is_pro(uid) else "Not active"
-        await say(uid, f"💎 <b>PREMIUM</b>: {state_text}\n{LINE}\n🚀 Turbo and 💎 Deep models\n🎭 Business, Writer and Coder styles\n🧠 Longer memory on Deep",
+        await say(uid, f"💎 <b>PREMIUM</b>: {state_text}\n{LINE}\n🎭 Business, Writer and Coder styles\n✨ Extra ways to personalize your replies",
                   [[btn("⚡ Credit Store", "shop")]])
     elif text == "📢 Group":
         await say(uid, "📢 News and new features", [[{"text": "✨ Join", "url": await redis("GET", "ai:group") or GROUP}]])
@@ -460,7 +631,7 @@ async def on_message(m):
         me = (await tg("getMe", {}))["result"]["username"]
         await say(uid, f"🎁 Earn 200 credits per new friend:\nhttps://t.me/{me}?start={uid}")
     elif text in ("❓ Help", "/terms"):
-        await say(uid, f"💬 Text from 8 · 🎙 Voice {VOICE} · 📸 Photo {PHOTO} · 🎨 Image {IMAGE} credits.\n\nYour messages go to Google's AI, which may use them to improve its products. Don't send private information. AI can be wrong.")
+        await say(uid, f"💬 Text from 10 · 🎙 Voice {VOICE} · 📸 Photo {PHOTO} · 🎨 Image {IMAGE} credits.\n\nYour messages go to Google's AI, which may use them to improve its products. Don't send private information. AI can be wrong.")
     elif text == "/paysupport":
         await say(uid, f"Payment help: {os.getenv('SUPPORT_CONTACT', 'the bot owner')}", plain=True)
     elif await redis("GET", state) == "image":
